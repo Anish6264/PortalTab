@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PortalTab</title>
+<style>
+:root{--bg1:#101a33;--bg2:#0a0f1f;--ink:#e8eefc;--muted:#9aa9cc;--portal:#3be8ff;--ball:#ff5c9a;--line:#2a3a63}
+*,*::before,*::after{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:radial-gradient(120% 120% at 50% 40%,var(--bg1),var(--bg2));color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;user-select:none;-webkit-user-select:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
+canvas.drag{cursor:grabbing}
+.edge{position:fixed;width:22px;top:0;height:0;opacity:0;pointer-events:none;transition:opacity .3s ease,top .1s linear,height .1s linear}
+.edge.on{opacity:1;animation:pulse 1.8s ease-in-out infinite}
+.edge.left{left:0;background:linear-gradient(to right,var(--portal),rgba(59,232,255,0));box-shadow:4px 0 28px rgba(59,232,255,.55)}
+.edge.right{right:0;background:linear-gradient(to left,var(--portal),rgba(59,232,255,0));box-shadow:-4px 0 28px rgba(59,232,255,.55)}
+@keyframes pulse{50%{filter:brightness(.65)}}
+@media (prefers-reduced-motion:reduce){.edge.on{animation:none}.edge{transition:none}}
+.hud{position:fixed;top:14px;left:34px;background:rgba(10,15,31,.78);border:1px solid var(--line);border-radius:8px;padding:10px 12px;display:grid;gap:3px;font-size:13px;max-width:calc(100% - 68px)}
+.hud code{font-family:ui-monospace,Menlo,Consolas,monospace;color:var(--portal)}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#e0566b;margin-right:6px}
+.dot.ok{background:#3ddc97}
+.hud button{margin-top:6px;font:inherit;font-weight:600;padding:6px 10px;border-radius:6px;border:1px solid var(--portal);background:transparent;color:var(--ink);cursor:pointer}
+.hud button:hover{background:rgba(59,232,255,.15)}
+:focus-visible{outline:3px solid var(--portal);outline-offset:2px}
+.dbg{font:11px/1.4 ui-monospace,Menlo,Consolas,monospace;color:var(--muted);word-break:break-all}
+.hud label{display:grid;gap:2px;font-size:12px;color:var(--muted);margin-top:4px}
+.hud select{font:inherit;padding:4px;border-radius:6px;border:1px solid var(--line);background:var(--bg2);color:var(--ink)}
+.hint{position:fixed;left:0;right:0;bottom:14px;text-align:center;color:var(--muted);margin:0;padding:0 34px;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Physics sandbox. Drag the ball and release to flick it."></canvas>
+<div class="edge left" id="edgeL"></div>
+<div class="edge right" id="edgeR"></div>
+<section class="hud" aria-label="Status">
+  <div>Window <code id="wid"></code></div>
+  <div id="peerLine" role="status" aria-live="polite"></div>
+  <div id="portalLine"></div>
+  <div id="ballLine"></div>
+  <div class="dbg" id="dbg"></div>
+  <label for="link">Link mode
+    <select id="link"><option value="auto">Auto-detect (screen position)</option><option value="left">Manual: I am the LEFT window</option><option value="right">Manual: I am the RIGHT window</option></select>
+  </label>
+  <button type="button" id="swap">Swap sides (fallback)</button>
+  <button type="button" id="spawn">Reset / Spawn ball</button>
+</section>
+<p class="hint">Open this page in a second window, snap the two side by side, then flick the ball toward the glowing edge.</p>
+
+<script>
+(() => {
+  'use strict';
+  // ---------- constants ----------
+  const R = 18, REST = 0.95, DRAG = 0.08, MAX_SPEED = 2800;
+  const GAP_TOL = 60;          // px gap allowed between windows (invisible borders, snapping gaps)
+  const MIN_OVERLAP = 40;      // px of shared vertical span needed for a portal
+  const HEARTBEAT_MS = 400, PEER_TIMEOUT_MS = 1500, ACK_MS = 600;
+
+  const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'id-' + Math.random().toString(36).slice(2) + Date.now().toString(36));
+  const myId = uid();
+  const channel = new BroadcastChannel('portaltab-sync');
+  const send = m => { try { channel.postMessage(m); } catch { /* channel closed */ } };
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const $ = s => document.querySelector(s);
+
+  const canvas = $('#c'), ctx = canvas.getContext('2d');
+  const peers = new Map();       // id -> { b: bounds, seen: performance.now() }
+  const seenHandoffs = new Set();
+  let ball = { x: 0, y: 0, vx: 0, vy: 0, active: false };
+  let pending = null;            // handoff waiting for an ack: { id, snapshot, timer }
+  let linkMode = 'auto', swapped = false;
+  let dragging = false, samples = [];
+  let rafId = 0, last = 0, lastGeo = '', tornDown = false;
+
+  // ---------- window geometry in shared screen space ----------
+  function myBounds() {
+    const chromeOffsetY = Math.max(0, window.outerHeight - window.innerHeight); // toolbar/tab strip height
+    return { id: myId, x: window.screenX, y: window.screenY + chromeOffsetY, width: window.innerWidth, height: window.innerHeight, timestamp: Date.now() };
+  }
+  const broadcastBounds = () => send({ type: 'bounds', bounds: myBounds() });
+
+  // Finds the neighbor on each side: close in x and sharing enough vertical span.
+  const adjacent = (me, b) => {
+    const ov = Math.min(me.y + me.height, b.y + b.height) - Math.max(me.y, b.y);
+    return ov >= MIN_OVERLAP && (Math.abs(b.x - (me.x + me.width)) <= GAP_TOL || Math.abs(me.x - (b.x + b.width)) <= GAP_TOL);
+  };
+  function computePortals() {
+    const now = performance.now(), me = myBounds();
+    let left = null, right = null, fallback = false;
+    for (const [id, p] of peers) {
+      if (now - p.seen > PEER_TIMEOUT_MS) { peers.delete(id); continue; }   // heartbeat timeout
+      let b = p.b, mode = linkMode;
+      // Auto mode: if the browser reports identical positions (e.g. Wayland) or the windows together fill the screen
+      // but the geometry does not line up, pair them by id instead. "Swap sides" flips which window is left.
+      if (mode === 'auto' && !adjacent(me, b) &&
+          ((Math.abs(b.x - me.x) < 5 && Math.abs(b.y - me.y) < 5) || me.width + b.width >= screen.availWidth * 0.85)) {
+        mode = ((myId < b.id) !== swapped) ? 'left' : 'right'; fallback = true;
+      }
+      if (mode === 'left') b = { ...b, x: me.x + me.width, y: me.y };   // pretend the peer sits flush beside me, top-aligned
+      else if (mode === 'right') b = { ...b, x: me.x - b.width, y: me.y };
+      const top = Math.max(me.y, b.y), bot = Math.min(me.y + me.height, b.y + b.height), ov = bot - top;
+      if (ov < MIN_OVERLAP) continue;
+      const c = { b, top, bot, ov };
+      if (Math.abs(b.x - (me.x + me.width)) <= GAP_TOL && (!right || ov > right.ov)) right = c;
+      if (Math.abs(me.x - (b.x + b.width)) <= GAP_TOL && (!left || ov > left.ov)) left = c;
+    }
+    return { me, left, right, fallback };
+  }
+
+  // ---------- ball ownership ----------
+  function spawnBall(auto) {
+    const dir = Math.random() < 0.5 ? -1 : 1;
+    ball = { x: innerWidth / 2, y: innerHeight / 2, vx: 420 * dir, vy: -180, active: true };
+    if (pending) { clearTimeout(pending.timer); pending = null; }
+    send({ type: 'spawn', from: myId, auto });   // other windows drop their ball so only one exists
+  }
+
+  // The frame the ball's centre reaches the portal edge: runs once, then this window stops owning the ball.
+  function handoff(c, dir, me) {
+    const gx = me.x + ball.x, gy = me.y + ball.y;            // ball centre in shared screen space
+    const p = c.b;
+    const ny = clamp(gy - p.y, R, p.height - R);            // re-align to the neighbour's top (handles lower/higher windows)
+    const nx = dir > 0 ? Math.max(0, gx - p.x) : Math.min(p.width, gx - p.x);
+    const msg = { type: 'handoff', id: uid(), from: myId, to: p.id, ball: { x: nx, y: ny, vx: ball.vx, vy: ball.vy } };
+    const snapshot = { ...ball };
+    ball.active = false;                                     // guard 1: no more handoffs from later frames
+    pending = { id: msg.id, snapshot, timer: setTimeout(rollback, ACK_MS) }; // guard 2: one in flight at a time
+    send(msg);
+  }
+  function rollback() {      // no ack: the neighbour vanished, so keep the ball and bounce it off the wall
+    if (!pending) return;
+    ball = { ...pending.snapshot, active: true };
+    ball.x = clamp(ball.x, R, innerWidth - R); ball.vx = -ball.vx;
+    pending = null;
+  }
+
+  channel.onmessage = ev => {
+    const m = ev.data;
+    if (!m || m.from === myId) return;
+    switch (m.type) {
+      case 'hello': broadcastBounds(); break;
+      case 'bounds': if (m.bounds && m.bounds.id !== myId) peers.set(m.bounds.id, { b: m.bounds, seen: performance.now() }); break;
+      case 'swap': swapped = !swapped; break;
+      case 'bye': peers.delete(m.from); break;
+      case 'spawn':
+        if (m.auto && ball.active && myId < m.from) break;   // tie-break when two windows auto-spawn together
+        ball.active = false; break;
+      case 'handoff':
+        if (m.to !== myId) break;
+        send({ type: 'ack', id: m.id, from: myId, to: m.from });
+        if (seenHandoffs.has(m.id)) break;                   // duplicate delivery: ack again, never spawn twice
+        seenHandoffs.add(m.id); if (seenHandoffs.size > 50) seenHandoffs.delete(seenHandoffs.values().next().value);
+        ball = { ...m.ball, active: true }; break;
+      case 'ack':
+        if (m.to === myId && pending && pending.id === m.id) { clearTimeout(pending.timer); pending = null; }
+        break;
+    }
+  };
+
+  // ---------- physics (delta time) ----------
+  function step(dt, P) {
+    if (!ball.active || dragging) return;
+    const k = Math.max(0, 1 - DRAG * dt);
+    ball.vx *= k; ball.vy *= k;
+    ball.x += ball.vx * dt; ball.y += ball.vy * dt;
+    const W = innerWidth, H = innerHeight;
+    if (ball.y < R) { ball.y = R; ball.vy = Math.abs(ball.vy) * REST; }
+    else if (ball.y > H - R) { ball.y = H - R; ball.vy = -Math.abs(ball.vy) * REST; }
+    const gy = P.me.y + ball.y;
+    const open = c => c && gy >= c.top && gy <= c.bot;       // ball lines up with the neighbour's window
+    if (ball.vx > 0) {
+      if (open(P.right)) { if (ball.x >= W) handoff(P.right, 1, P.me); }
+      else if (ball.x > W - R) { ball.x = W - R; ball.vx = -ball.vx * REST; }
+    } else if (ball.vx < 0) {
+      if (open(P.left)) { if (ball.x <= 0) handoff(P.left, -1, P.me); }
+      else if (ball.x < R) { ball.x = R; ball.vx = -ball.vx * REST; }
+    }
+  }
+
+  // ---------- click and flick ----------
+  canvas.addEventListener('pointerdown', e => {
+    if (!ball.active || Math.hypot(e.clientX - ball.x, e.clientY - ball.y) > R + 24) return;
+    dragging = true; samples = []; canvas.setPointerCapture(e.pointerId); canvas.classList.add('drag');
+    ball.vx = ball.vy = 0;
+  });
+  canvas.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    ball.x = clamp(e.clientX, R, innerWidth - R); ball.y = clamp(e.clientY, R, innerHeight - R);
+    samples.push({ x: ball.x, y: ball.y, t: performance.now() }); if (samples.length > 8) samples.shift();
+  });
+  function release(flick) {
+    if (!dragging) return;
+    dragging = false; canvas.classList.remove('drag');
+    const end = samples[samples.length - 1];
+    const start = end && samples.find(s => end.t - s.t <= 100);
+    if (flick && end && start && end.t - start.t > 8) {
+      const sec = (end.t - start.t) / 1000;
+      let vx = (end.x - start.x) / sec, vy = (end.y - start.y) / sec;
+      const sp = Math.hypot(vx, vy);
+      if (sp > MAX_SPEED) { vx *= MAX_SPEED / sp; vy *= MAX_SPEED / sp; }
+      ball.vx = vx; ball.vy = vy;
+    }
+  }
+  canvas.addEventListener('pointerup', () => release(true));
+  canvas.addEventListener('pointercancel', () => release(false));
+
+  // ---------- drawing + HUD ----------
+  function sizeCanvas() {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(innerWidth * dpr); canvas.height = Math.round(innerHeight * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  function draw() {
+    ctx.clearRect(0, 0, innerWidth, innerHeight);
+    if (!ball.active) return;
+    const g = ctx.createRadialGradient(ball.x - 6, ball.y - 6, 2, ball.x, ball.y, R);
+    g.addColorStop(0, '#fff'); g.addColorStop(1, '#ff5c9a');
+    ctx.shadowColor = '#ff5c9a'; ctx.shadowBlur = 22;
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(ball.x, ball.y, R, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+  const edgeL = $('#edgeL'), edgeR = $('#edgeR'), cache = {};
+  function setText(key, el, txt) { if (cache[key] !== txt) { cache[key] = txt; el.textContent = txt; } }
+  function updateEdge(el, c, me) {
+    el.classList.toggle('on', !!c);
+    if (c) { el.style.top = (c.top - me.y) + 'px'; el.style.height = c.ov + 'px'; }
+  }
+  function updateHUD(P) {
+    updateEdge(edgeL, P.left, P.me); updateEdge(edgeR, P.right, P.me);
+    const n = peers.size;
+    const peerEl = $('#peerLine');
+    const peerTxt = n ? 'Connected to ' + n + ' peer' + (n > 1 ? 's' : '') : 'No peer found';
+    if (cache.peer !== peerTxt) { cache.peer = peerTxt; peerEl.innerHTML = '<span class="dot' + (n ? ' ok' : '') + '"></span>'; peerEl.append(peerTxt); }
+    const fp = peers.values().next().value;
+    setText('dbg', $('#dbg'), 'me x' + P.me.x + ' y' + P.me.y + ' ' + P.me.width + 'x' + P.me.height + ' (outer ' + outerWidth + 'x' + outerHeight + ')' +
+      (P.fallback ? ' [fallback pairing]' : '') + (fp ? ' | peer x' + fp.b.x + ' y' + fp.b.y + ' ' + fp.b.width + 'x' + fp.b.height : ' | no peer'));
+    setText('portal', $('#portalLine'), 'Portals: left ' + (P.left ? 'open' : 'wall') + ', right ' + (P.right ? 'open' : 'wall'));
+    setText('ball', $('#ballLine'), ball.active ? 'Ball: in this window' : (pending ? 'Ball: crossing over' : 'Ball: in another window'));
+  }
+
+  // ---------- main loop ----------
+  function frame(t) {
+    rafId = requestAnimationFrame(frame);
+    const dt = Math.min((t - (last || t)) / 1000, 0.05);   // delta time, capped after tab stalls
+    last = t;
+    const geo = [screenX, screenY, innerWidth, innerHeight, outerHeight].join();
+    if (geo !== lastGeo) { lastGeo = geo; broadcastBounds(); }   // window moved or resized
+    const P = computePortals();
+    step(dt, P); draw(); updateHUD(P);
+  }
+  window.addEventListener('resize', () => {
+    sizeCanvas();
+    if (ball.active) { ball.x = clamp(ball.x, R, innerWidth - R); ball.y = clamp(ball.y, R, innerHeight - R); }
+    broadcastBounds();
+  });
+  $('#link').addEventListener('change', e => { linkMode = e.target.value; });
+  $('#swap').addEventListener('click', () => { swapped = !swapped; send({ type: 'swap', from: myId }); });
+  $('#spawn').addEventListener('click', () => spawnBall(false));
+
+  // ---------- startup + teardown ----------
+  $('#wid').textContent = myId.slice(0, 8);
+  sizeCanvas();
+  const heartbeat = setInterval(broadcastBounds, HEARTBEAT_MS);
+  send({ type: 'hello', from: myId }); broadcastBounds();
+  const autoSpawn = setTimeout(() => { if (!peers.size && !ball.active) spawnBall(true); }, 700);
+  rafId = requestAnimationFrame(frame);
+
+  function teardown() {
+    if (tornDown) return; tornDown = true;
+    send({ type: 'bye', from: myId });
+    cancelAnimationFrame(rafId); clearInterval(heartbeat); clearTimeout(autoSpawn);
+    if (pending) clearTimeout(pending.timer);
+    channel.close();
+  }
+  window.addEventListener('beforeunload', teardown);
+  window.addEventListener('pagehide', teardown);
+})();
+</script>
+</body>
+</html>
