@@ -2,10 +2,14 @@
 
 A two-window physics sandbox in vanilla HTML, CSS and JavaScript. Flick a ball and it travels between two browser windows placed side by side.
 
-**Live site:** _add your deployed URL here_
+**Live site:** https://portaltab-inky.vercel.app/
 
-## Screenshots
-_Add screenshots or a screen recording here (for example `docs/demo.gif`)._
+## Screen Recording
+
+https://github.com/user-attachments/assets/8eb2cc97-500a-44f5-beea-931666954621
+
+
+
 
 ## Setup
 1. Open the live site in one browser window.
